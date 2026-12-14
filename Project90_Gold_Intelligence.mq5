@@ -16,6 +16,9 @@ int h1ATR;
 
 datetime lastM15Bar = 0;
 
+//+------------------------------------------------------------------+
+//| Read indicator value                                             |
+//+------------------------------------------------------------------+
 bool GetIndicatorValue(int handle, int shift, double &value)
 {
    double buffer[];
@@ -28,7 +31,12 @@ bool GetIndicatorValue(int handle, int shift, double &value)
    return true;
 }
 
-string GetTrend(int fastHandle, int slowHandle)
+//+------------------------------------------------------------------+
+//| Trend detection for selected timeframe                           |
+//+------------------------------------------------------------------+
+string GetTrend(int fastHandle,
+                int slowHandle,
+                ENUM_TIMEFRAMES timeframe)
 {
    double fast, slow;
 
@@ -38,7 +46,7 @@ string GetTrend(int fastHandle, int slowHandle)
    if(!GetIndicatorValue(slowHandle, 1, slow))
       return "DATA ERROR";
 
-   double closePrice = iClose(InpSymbol, PERIOD_H1, 1);
+   double closePrice = iClose(InpSymbol, timeframe, 1);
 
    if(closePrice == 0)
       return "NO DATA";
@@ -52,6 +60,9 @@ string GetTrend(int fastHandle, int slowHandle)
    return "NEUTRAL";
 }
 
+//+------------------------------------------------------------------+
+//| Find latest two confirmed swing highs and lows                    |
+//+------------------------------------------------------------------+
 bool FindSwings(double &latestHigh,
                 double &previousHigh,
                 double &latestLow,
@@ -80,6 +91,7 @@ bool FindSwings(double &latestHigh,
    latestLow = 0;
    previousLow = 0;
 
+   // Start at index 2 so two newer and two older candles exist.
    for(int i = 2; i < copied - 2; i++)
    {
       bool isHigh =
@@ -121,6 +133,9 @@ bool FindSwings(double &latestHigh,
    return (highCount == 2 && lowCount == 2);
 }
 
+//+------------------------------------------------------------------+
+//| Identify market structure                                        |
+//+------------------------------------------------------------------+
 string GetMarketStructure(double latestHigh,
                           double previousHigh,
                           double latestLow,
@@ -146,6 +161,9 @@ string GetMarketStructure(double latestHigh,
    return "MIXED STRUCTURE";
 }
 
+//+------------------------------------------------------------------+
+//| Detect liquidity sweep                                           |
+//+------------------------------------------------------------------+
 string CheckLiquiditySweep(double swingHigh,
                            double swingLow)
 {
@@ -165,6 +183,9 @@ string CheckLiquiditySweep(double swingHigh,
    return "NO SWEEP";
 }
 
+//+------------------------------------------------------------------+
+//| Initialization                                                   |
+//+------------------------------------------------------------------+
 int OnInit()
 {
    if(!SymbolSelect(InpSymbol, true))
@@ -197,6 +218,12 @@ int OnInit()
       return INIT_FAILED;
    }
 
+   if(InpTimerSeconds < 1)
+   {
+      Print("Project 90: Invalid timer setting.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+
    EventSetTimer(InpTimerSeconds);
 
    Print("PROJECT 90 v0.30 INITIALIZED");
@@ -207,19 +234,25 @@ int OnInit()
    return INIT_SUCCEEDED;
 }
 
+//+------------------------------------------------------------------+
+//| Shutdown                                                         |
+//+------------------------------------------------------------------+
 void OnDeinit(const int reason)
 {
    EventKillTimer();
 
-   IndicatorRelease(h4Fast);
-   IndicatorRelease(h4Slow);
-   IndicatorRelease(h1Fast);
-   IndicatorRelease(h1Slow);
-   IndicatorRelease(h1ATR);
+   if(h4Fast != INVALID_HANDLE) IndicatorRelease(h4Fast);
+   if(h4Slow != INVALID_HANDLE) IndicatorRelease(h4Slow);
+   if(h1Fast != INVALID_HANDLE) IndicatorRelease(h1Fast);
+   if(h1Slow != INVALID_HANDLE) IndicatorRelease(h1Slow);
+   if(h1ATR != INVALID_HANDLE) IndicatorRelease(h1ATR);
 
    Print("Project 90 stopped.");
 }
 
+//+------------------------------------------------------------------+
+//| Main monitoring engine                                           |
+//+------------------------------------------------------------------+
 void OnTimer()
 {
    datetime closedBar = iTime(InpSymbol, PERIOD_M15, 1);
@@ -239,8 +272,8 @@ void OnTimer()
 
    lastM15Bar = closedBar;
 
-   string h4Trend = GetTrend(h4Fast, h4Slow);
-   string h1Trend = GetTrend(h1Fast, h1Slow);
+   string h4Trend = GetTrend(h4Fast, h4Slow, PERIOD_H4);
+   string h1Trend = GetTrend(h1Fast, h1Slow, PERIOD_H1);
 
    string structure = GetMarketStructure(
       latestHigh, previousHigh,
@@ -251,7 +284,7 @@ void OnTimer()
       latestHigh, latestLow
    );
 
-   double atr;
+   double atr = 0;
 
    if(!GetIndicatorValue(h1ATR, 1, atr))
       atr = 0;
