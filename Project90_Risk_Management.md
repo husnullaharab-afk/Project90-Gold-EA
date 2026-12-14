@@ -1,58 +1,119 @@
-# PROJECT 90 — RISK MANAGEMENT
 
-## 1. Core Principle
-Protect capital before pursuing profit.
+# PROJECT 90 — RISK MANAGEMENT ENGINE
+## Version 0.50
 
-## 2. Initial Risk Parameters
+### 1. Core Principle
+Capital preservation comes before profit.
 
-| Parameter | Initial Setting |
-|---|---:|
-| Risk per trade | 0.5% |
-| Daily maximum loss | 2% |
-| Weekly maximum loss | 5% |
-| Maximum open positions | 2 |
-| Martingale | Disabled |
-| Grid trading | Disabled |
-| Averaging down | Disabled |
+The system must reject trades that exceed risk limits.
 
-These are proposed research settings, not final live-trading settings.
+### 2. Initial Risk Settings
 
-## 3. Position Sizing
+- Risk per trade: 0.5% of equity.
+- Maximum daily loss: 2%.
+- Maximum weekly loss: 5%.
+- Maximum simultaneous positions: 2.
+- Maximum one open position per symbol: 1.
 
-The EA must calculate position size using:
+These are initial research settings, not approved live-trading settings.
 
-- Account equity
-- Risk percentage
-- Stop-loss distance
-- GOLD contract specifications
-- Tick size and tick value
+### 3. Position Sizing
 
-Never use a fixed lot size without checking account risk.
+Position size must be calculated using:
 
-## 4. Stop Loss
+Risk Amount = Account Equity × Risk Percentage
 
-Every trade must have a protective stop loss.
+Lot Size = Risk Amount / Estimated Loss Per Lot at Stop Loss
 
-Stop-loss placement must be based on market structure and trade invalidation.
+The calculation must account for:
+- Contract size.
+- Tick size.
+- Tick value.
+- Account currency.
+- Stop-loss distance.
+- Broker volume minimum.
+- Broker volume maximum.
+- Broker volume step.
 
-## 5. Trading Restrictions
+Always round volume down to a valid broker volume step.
 
-The EA must avoid trading when:
+Never increase volume to compensate for a previous loss.
 
-- Spread is excessive.
-- Market data is unavailable.
-- Trading conditions are abnormal.
-- Daily loss limit is reached.
-- Weekly loss limit is reached.
-- Position sizing cannot be calculated safely.
+### 4. Stop-Loss Rules
 
-## 6. Safety Rules
+BUY:
+- Stop loss below the confirmed structural invalidation level.
 
-- Never increase risk to recover losses.
-- Never remove a stop loss to avoid closing a losing trade.
-- Never open trades without a valid setup.
-- Stop trading when risk limits are reached.
+SELL:
+- Stop loss above the confirmed structural invalidation level.
 
-## 7. Validation
+Additional requirements:
+- Consider current volatility using ATR.
+- Respect broker minimum stop distance.
+- Reject trades with invalid stop-loss placement.
+- Never open a trade without a protective stop loss.
 
-All risk calculations must be checked against XM GOLD# contract specifications before demo or live execution.
+### 5. Daily Protection
+
+The system must:
+- Track daily realized losses.
+- Track floating losses.
+- Include trading costs when calculating results.
+- Stop accepting new entries after the daily loss limit.
+- Reset the daily counter at the broker trading-day boundary.
+
+### 6. Weekly Protection
+
+The system must:
+- Track weekly trading performance.
+- Include realized and floating losses.
+- Block new entries after the weekly loss limit.
+- Reset only at the defined weekly boundary.
+
+### 7. Exposure Protection
+
+- Maximum two simultaneous positions.
+- No duplicate entries for the same setup.
+- No martingale.
+- No grid.
+- No averaging down.
+- No uncontrolled correlation exposure.
+
+### 8. Trade Management
+
+Every trade must have:
+- Valid entry.
+- Protective stop loss.
+- Defined risk amount.
+- Defined exit conditions.
+
+Break-even and trailing-stop functions must be tested before deployment.
+
+### 9. Emergency Protection
+
+The EA must reject new entries when:
+- Market data is unreliable.
+- Spread exceeds the configured maximum.
+- Trading is disabled.
+- Broker execution conditions are invalid.
+- Daily or weekly limits are reached.
+- Position sizing cannot be verified.
+
+### 10. Testing Requirements
+
+Before live deployment:
+- Verify GOLD# contract specifications.
+- Test position sizing.
+- Test stop-loss calculations.
+- Test daily and weekly limits.
+- Test gap and slippage scenarios.
+- Backtest different market conditions.
+- Run forward testing on a demo account.
+
+### 11. Safety Status
+
+Version 0.50 specification only.
+
+No live order execution is authorized.
+
+All risk controls must be implemented and independently tested before real-money trading.
