@@ -23,6 +23,8 @@ int h1Fast, h1Slow;
 int h1ATR;
 
 datetime lastM5Bar = 0;
+int pendingSweepDirection = 0;
+datetime pendingSweepCloseTime = 0;
 datetime lastSignalM15Bar = 0;
 
 double dayStartEquity = 0;
@@ -770,8 +772,32 @@ void OnTimer()
 
    datetime sweepCloseTime = 0;
 
-int sweep = CheckLiquiditySweep(
-   latestHigh, latestLow, sweepCloseTime);
+datetime detectedSweepCloseTime = 0;
+
+int detectedSweep = CheckLiquiditySweep(
+   latestHigh, latestLow, detectedSweepCloseTime);
+
+if(detectedSweep != 0 &&
+   detectedSweepCloseTime > pendingSweepCloseTime)
+{
+   pendingSweepDirection = detectedSweep;
+   pendingSweepCloseTime = detectedSweepCloseTime;
+}
+
+datetime latestClosedM5Time =
+   iTime(InpSymbol, PERIOD_M5, 1);
+
+if(pendingSweepCloseTime > 0 &&
+   latestClosedM5Time >= pendingSweepCloseTime + 900)
+{
+   pendingSweepDirection = 0;
+   pendingSweepCloseTime = 0;
+}
+
+int sweep = pendingSweepDirection;
+
+int confirmation =
+   CheckM5Confirmation(pendingSweepCloseTime);
 
 int confirmation = CheckM5Confirmation(sweepCloseTime);
 
