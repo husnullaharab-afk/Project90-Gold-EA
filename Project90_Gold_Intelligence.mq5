@@ -18,9 +18,11 @@ input double InpWeeklyLossLimit = 5.0;
 input double InpMaxSpreadPoints = 80.0;
 input int InpMaxPositions = 2;
 
-int h4Fast, h4Slow;
-int h1Fast, h1Slow;
-int h1ATR;
+int h4Fast = INVALID_HANDLE;
+int h4Slow = INVALID_HANDLE;
+int h1Fast = INVALID_HANDLE;
+int h1Slow = INVALID_HANDLE;
+int h1ATR = INVALID_HANDLE;
 
 datetime lastM5Bar = 0;
 int pendingSweepDirection = 0;
@@ -209,6 +211,7 @@ int CheckLiquiditySweep(double swingHigh,
 //+------------------------------------------------------------------+
 //| M5 breakout confirmation                                         |
 //+------------------------------------------------------------------+
+
 int CheckM5Confirmation(datetime sweepCloseTime)
 {
    if(sweepCloseTime <= 0)
@@ -217,20 +220,71 @@ int CheckM5Confirmation(datetime sweepCloseTime)
    MqlRates candles[];
    ArraySetAsSeries(candles, true);
 
-   if(CopyRates(InpSymbol, PERIOD_M5, 1, 2, candles) != 2)
+   int copied = CopyRates(
+      InpSymbol, PERIOD_M5, 1, 100, candles
+   );
+
+   if(copied < 10)
       return 0;
 
+   // Latest closed M5 candle must be after the sweep.
    if(candles[0].time < sweepCloseTime)
       return 0;
 
-   if(candles[0].close > candles[1].high)
+   double swingHigh = 0;
+   double swingLow = 0;
+
+   bool foundHigh = false;
+   bool foundLow = false;
+
+   // Find confirmed swings formed after the M15 sweep.
+   for(int i = 3; i < copied - 2; i++)
+   {
+      // Stop when older candles are before the sweep.
+      if(candles[i].time < sweepCloseTime)
+         break;
+
+      bool isHigh =
+         candles[i].high > candles[i-1].high &&
+         candles[i].high > candles[i-2].high &&
+         candles[i].high > candles[i+1].high &&
+         candles[i].high > candles[i+2].high;
+
+      bool isLow =
+         candles[i].low < candles[i-1].low &&
+         candles[i].low < candles[i-2].low &&
+         candles[i].low < candles[i+1].low &&
+         candles[i].low < candles[i+2].low;
+
+      if(isHigh && !foundHigh)
+      {
+         swingHigh = candles[i].high;
+         foundHigh = true;
+      }
+
+      if(isLow && !foundLow)
+      {
+         swingLow = candles[i].low;
+         foundLow = true;
+      }
+
+      if(foundHigh && foundLow)
+         break;
+   }
+
+   if(!foundHigh || !foundLow)
+      return 0;
+
+   // Confirm only with a closed M5 candle.
+   if(candles[0].close > swingHigh)
       return 1;
 
-   if(candles[0].close < candles[1].low)
+   if(candles[0].close < swingLow)
       return -1;
 
    return 0;
 }
+
 
 //+------------------------------------------------------------------+
 //| Calendar keys                                                    |
@@ -563,20 +617,11 @@ double CalculateRiskVolume(ENUM_ORDER_TYPE orderType,
 //| Risk permission                                                  |
 //+------------------------------------------------------------------+
 
-
 bool RiskPermission()
 {
    if(!riskReady)
    {
       Print("RISK BLOCK: Risk state not ready.");
-      return false;
-   }
-
-   UpdateRiskPeriods();
-
-   if(!riskReady)
-   {
-      Print("RISK BLOCK: Risk state recovery failed.");
       return false;
    }
 
@@ -591,40 +636,34 @@ bool RiskPermission()
    string weekLockName = base + "WEEK_LOCK";
 
    if(dailyDD >= InpDailyLossLimit)
-   {
       dailyRiskLocked = true;
 
+   if(weeklyDD >= InpWeeklyLossLimit)
+      weeklyRiskLocked = true;
+
+   if(dailyRiskLocked)
+   {
       if(GlobalVariableSet(dayLockName, 1) == 0)
       {
          riskReady = false;
-         Print("RISK ERROR: Cannot save daily lock.");
          return false;
       }
    }
 
-   if(weeklyDD >= InpWeeklyLossLimit)
+   if(weeklyRiskLocked)
    {
-      weeklyRiskLocked = true;
-
       if(GlobalVariableSet(weekLockName, 1) == 0)
       {
          riskReady = false;
-         Print("RISK ERROR: Cannot save weekly lock.");
          return false;
       }
    }
 
    GlobalVariablesFlush();
 
-   if(dailyRiskLocked)
+   if(dailyRiskLocked || weeklyRiskLocked)
    {
-      Print("RISK BLOCK: Daily loss lock active.");
-      return false;
-   }
-
-   if(weeklyRiskLocked)
-   {
-      Print("RISK BLOCK: Weekly loss lock active.");
+      Print("RISK BLOCK: Daily or weekly loss limit reached.");
       return false;
    }
 
@@ -635,6 +674,8 @@ bool RiskPermission()
    }
 
    return true;
+
+
 }
 
 
@@ -676,25 +717,49 @@ if(InpTimerSeconds < 1 ||
    h1ATR = iATR(InpSymbol, PERIOD_H1, InpATRPeriod);
 
    if(h4Fast == INVALID_HANDLE ||
-      h4Slow == INVALID_HANDLE ||
-      h1Fast == INVALID_HANDLE ||
-      h1Slow == INVALID_HANDLE ||
-      h1ATR == INVALID_HANDLE)
-   {
-      Print("Project 90: Indicator initialization failed.");
-      return INIT_FAILED;
-   }
+   h4Slow == INVALID_HANDLE ||
+   h1Fast == INVALID_HANDLE ||
+   h1Slow == INVALID_HANDLE ||
+   h1ATR == INVALID_HANDLE)
+{
+   Print("Project 90: Indicator initialization failed.");
+
+   if(h4Fast != INVALID_HANDLE) IndicatorRelease(h4Fast);
+   if(h4Slow != INVALID_HANDLE) IndicatorRelease(h4Slow);
+   if(h1Fast != INVALID_HANDLE) IndicatorRelease(h1Fast);
+   if(h1Slow != INVALID_HANDLE) IndicatorRelease(h1Slow);
+   if(h1ATR != INVALID_HANDLE) IndicatorRelease(h1ATR);
+
+   return INIT_FAILED;
+}
 
    UpdateRiskPeriods();
 
 if(!riskReady)
 {
    Print("Project 90: Risk state initialization failed.");
+
+   IndicatorRelease(h4Fast);
+   IndicatorRelease(h4Slow);
+   IndicatorRelease(h1Fast);
+   IndicatorRelease(h1Slow);
+   IndicatorRelease(h1ATR);
+
    return INIT_FAILED;
 }
+if(!EventSetTimer(InpTimerSeconds))
+{
+   Print("Project 90: Timer initialization failed.");
 
-   if(!EventSetTimer(InpTimerSeconds))
-      return INIT_FAILED;
+   IndicatorRelease(h4Fast);
+   IndicatorRelease(h4Slow);
+   IndicatorRelease(h1Fast);
+   IndicatorRelease(h1Slow);
+   IndicatorRelease(h1ATR);
+
+   return INIT_FAILED;
+}
+   
 
    Print("PROJECT 90 v0.60 INITIALIZED");
    Print("Risk Management Engine active.");
@@ -710,14 +775,39 @@ void OnDeinit(const int reason)
 {
    EventKillTimer();
 
-   if(h4Fast != INVALID_HANDLE) IndicatorRelease(h4Fast);
-   if(h4Slow != INVALID_HANDLE) IndicatorRelease(h4Slow);
-   if(h1Fast != INVALID_HANDLE) IndicatorRelease(h1Fast);
-   if(h1Slow != INVALID_HANDLE) IndicatorRelease(h1Slow);
-   if(h1ATR != INVALID_HANDLE) IndicatorRelease(h1ATR);
+   if(h4Fast != INVALID_HANDLE)
+   {
+      IndicatorRelease(h4Fast);
+      h4Fast = INVALID_HANDLE;
+   }
 
-   Print("Project 90 stopped.");
+   if(h4Slow != INVALID_HANDLE)
+   {
+      IndicatorRelease(h4Slow);
+      h4Slow = INVALID_HANDLE;
+   }
+
+   if(h1Fast != INVALID_HANDLE)
+   {
+      IndicatorRelease(h1Fast);
+      h1Fast = INVALID_HANDLE;
+   }
+
+   if(h1Slow != INVALID_HANDLE)
+   {
+      IndicatorRelease(h1Slow);
+      h1Slow = INVALID_HANDLE;
+   }
+
+   if(h1ATR != INVALID_HANDLE)
+   {
+      IndicatorRelease(h1ATR);
+      h1ATR = INVALID_HANDLE;
+   }
+
+   Print("PROJECT 90: Shutdown complete.");
 }
+
 
 //+------------------------------------------------------------------+
 //| Main monitoring engine                                           |
@@ -770,8 +860,6 @@ void OnTimer()
       latestLow, previousLow
    );
 
-   datetime sweepCloseTime = 0;
-
 datetime detectedSweepCloseTime = 0;
 
 int detectedSweep = CheckLiquiditySweep(
@@ -799,8 +887,6 @@ int sweep = pendingSweepDirection;
 int confirmation =
    CheckM5Confirmation(pendingSweepCloseTime);
 
-int confirmation = CheckM5Confirmation(sweepCloseTime);
-
    int direction = 0;
 
    if(h4Trend == "BULLISH" && h1Trend == "BULLISH")
@@ -825,7 +911,12 @@ int confirmation = CheckM5Confirmation(sweepCloseTime);
       score += 20;
 
    double atr = 0;
-   GetIndicatorValue(h1ATR, 1, atr);
+
+if(!GetIndicatorValue(h1ATR, 1, atr) || atr <= 0)
+{
+   Print("ATR data unavailable. Monitoring skipped.");
+   return;
+}
 
    MqlTick tick;
 
@@ -836,8 +927,14 @@ int confirmation = CheckM5Confirmation(sweepCloseTime);
 
    if(point <= 0)
       return;
-
+if(tick.ask <= 0 || tick.bid <= 0 || tick.ask < tick.bid)
+{
+   Print("Invalid market prices. Monitoring skipped.");
+   return;
+}
    double spread = (tick.ask - tick.bid) / point;
+
+
 
    Print("Structure: ", structure);
    Print("Liquidity Sweep: ", sweep);
