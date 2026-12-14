@@ -1,20 +1,22 @@
 
 #property strict
-#property version   "0.30"
-#property description "Project 90 - Gold Market Structure Engine"
+#property version "0.40"
+#property description "Project 90 - Gold Entry Signal Engine"
 
 input string InpSymbol = "GOLD#";
 input int InpFastEMA = 50;
 input int InpSlowEMA = 200;
 input int InpATRPeriod = 14;
 input int InpSwingLookback = 150;
-input int InpTimerSeconds = 60;
+input int InpTimerSeconds = 30;
+input int InpMinSignalScore = 80;
 
 int h4Fast, h4Slow;
 int h1Fast, h1Slow;
 int h1ATR;
 
-datetime lastM15Bar = 0;
+datetime lastM5Bar = 0;
+datetime lastSignalM15Bar = 0;
 
 //+------------------------------------------------------------------+
 //| Read indicator value                                             |
@@ -32,7 +34,7 @@ bool GetIndicatorValue(int handle, int shift, double &value)
 }
 
 //+------------------------------------------------------------------+
-//| Trend detection for selected timeframe                           |
+//| Detect trend                                                     |
 //+------------------------------------------------------------------+
 string GetTrend(int fastHandle,
                 int slowHandle,
@@ -61,7 +63,7 @@ string GetTrend(int fastHandle,
 }
 
 //+------------------------------------------------------------------+
-//| Find latest two confirmed swing highs and lows                    |
+//| Find confirmed H1 swing points                                   |
 //+------------------------------------------------------------------+
 bool FindSwings(double &latestHigh,
                 double &previousHigh,
@@ -69,15 +71,11 @@ bool FindSwings(double &latestHigh,
                 double &previousLow)
 {
    MqlRates rates[];
-
    ArraySetAsSeries(rates, true);
 
    int copied = CopyRates(
-      InpSymbol,
-      PERIOD_H1,
-      1,
-      InpSwingLookback,
-      rates
+      InpSymbol, PERIOD_H1, 1,
+      InpSwingLookback, rates
    );
 
    if(copied < 10)
@@ -91,7 +89,6 @@ bool FindSwings(double &latestHigh,
    latestLow = 0;
    previousLow = 0;
 
-   // Start at index 2 so two newer and two older candles exist.
    for(int i = 2; i < copied - 2; i++)
    {
       bool isHigh =
@@ -134,53 +131,69 @@ bool FindSwings(double &latestHigh,
 }
 
 //+------------------------------------------------------------------+
-//| Identify market structure                                        |
+//| Market structure                                                 |
 //+------------------------------------------------------------------+
 string GetMarketStructure(double latestHigh,
                           double previousHigh,
                           double latestLow,
                           double previousLow)
 {
-   bool higherHigh = latestHigh > previousHigh;
-   bool higherLow  = latestLow > previousLow;
-   bool lowerHigh  = latestHigh < previousHigh;
-   bool lowerLow   = latestLow < previousLow;
+   bool hh = latestHigh > previousHigh;
+   bool hl = latestLow > previousLow;
+   bool lh = latestHigh < previousHigh;
+   bool ll = latestLow < previousLow;
 
-   if(higherHigh && higherLow)
-      return "BULLISH STRUCTURE: HH + HL";
+   if(hh && hl)
+      return "BULLISH";
 
-   if(lowerHigh && lowerLow)
-      return "BEARISH STRUCTURE: LH + LL";
+   if(lh && ll)
+      return "BEARISH";
 
-   if(higherHigh && lowerLow)
-      return "EXPANDING STRUCTURE";
-
-   if(lowerHigh && higherLow)
-      return "CONTRACTING STRUCTURE";
-
-   return "MIXED STRUCTURE";
+   return "MIXED";
 }
 
 //+------------------------------------------------------------------+
-//| Detect liquidity sweep                                           |
+//| Detect M15 liquidity sweep                                       |
+//| 1 = bullish, -1 = bearish, 0 = none                               |
 //+------------------------------------------------------------------+
-string CheckLiquiditySweep(double swingHigh,
-                           double swingLow)
+int CheckLiquiditySweep(double swingHigh, double swingLow)
 {
    MqlRates candle[];
+   ArraySetAsSeries(candle, true);
 
    if(CopyRates(InpSymbol, PERIOD_M15, 1, 1, candle) != 1)
-      return "NO M15 DATA";
+      return 0;
 
    if(candle[0].high > swingHigh &&
       candle[0].close < swingHigh)
-      return "BEARISH LIQUIDITY SWEEP";
+      return -1;
 
    if(candle[0].low < swingLow &&
       candle[0].close > swingLow)
-      return "BULLISH LIQUIDITY SWEEP";
+      return 1;
 
-   return "NO SWEEP";
+   return 0;
+}
+
+//+------------------------------------------------------------------+
+//| M5 breakout confirmation                                         |
+//| 1 = bullish, -1 = bearish, 0 = none                               |
+//+------------------------------------------------------------------+
+int CheckM5Confirmation()
+{
+   MqlRates candles[];
+   ArraySetAsSeries(candles, true);
+
+   if(CopyRates(InpSymbol, PERIOD_M5, 1, 2, candles) != 2)
+      return 0;
+
+   if(candles[0].close > candles[1].high)
+      return 1;
+
+   if(candles[0].close < candles[1].low)
+      return -1;
+
+   return 0;
 }
 
 //+------------------------------------------------------------------+
@@ -188,6 +201,12 @@ string CheckLiquiditySweep(double swingHigh,
 //+------------------------------------------------------------------+
 int OnInit()
 {
+   if(InpTimerSeconds < 1 ||
+      InpSwingLookback < 10 ||
+      InpMinSignalScore < 1 ||
+      InpMinSignalScore > 100)
+      return INIT_PARAMETERS_INCORRECT;
+
    if(!SymbolSelect(InpSymbol, true))
    {
       Print("Project 90: Symbol selection failed.");
@@ -218,18 +237,16 @@ int OnInit()
       return INIT_FAILED;
    }
 
-   if(InpTimerSeconds < 1)
+   if(!EventSetTimer(InpTimerSeconds))
    {
-      Print("Project 90: Invalid timer setting.");
-      return INIT_PARAMETERS_INCORRECT;
+      Print("Project 90: Timer initialization failed.");
+      return INIT_FAILED;
    }
 
-   EventSetTimer(InpTimerSeconds);
-
-   Print("PROJECT 90 v0.30 INITIALIZED");
-   Print("Market Structure Engine active.");
+   Print("PROJECT 90 v0.40 INITIALIZED");
+   Print("Entry Signal Engine active.");
    Print("Symbol: ", InpSymbol);
-   Print("Monitoring only - no live orders.");
+   Print("Monitoring only - NO LIVE ORDERS.");
 
    return INIT_SUCCEEDED;
 }
@@ -251,14 +268,35 @@ void OnDeinit(const int reason)
 }
 
 //+------------------------------------------------------------------+
-//| Main monitoring engine                                           |
+//| Main signal engine                                               |
 //+------------------------------------------------------------------+
 void OnTimer()
 {
-   datetime closedBar = iTime(InpSymbol, PERIOD_M15, 1);
+   datetime currentM5Bar = iTime(InpSymbol, PERIOD_M5, 1);
 
-   if(closedBar == 0 || closedBar == lastM15Bar)
+   if(currentM5Bar == 0 || currentM5Bar == lastM5Bar)
       return;
+
+   lastM5Bar = currentM5Bar;
+
+   string h4Trend = GetTrend(h4Fast, h4Slow, PERIOD_H4);
+   string h1Trend = GetTrend(h1Fast, h1Slow, PERIOD_H1);
+
+   if(h4Trend == "DATA ERROR" ||
+      h1Trend == "DATA ERROR" ||
+      h4Trend == "NO DATA" ||
+      h1Trend == "NO DATA")
+   {
+      Print("Project 90: Waiting for trend data.");
+      return;
+   }
+
+   if(h4Trend != h1Trend ||
+      h4Trend == "NEUTRAL")
+   {
+      Print("Project 90: No trade - trend disagreement.");
+      return;
+   }
 
    double latestHigh, previousHigh;
    double latestLow, previousLow;
@@ -266,52 +304,74 @@ void OnTimer()
    if(!FindSwings(latestHigh, previousHigh,
                   latestLow, previousLow))
    {
-      Print("Project 90: Waiting for sufficient H1 swing data.");
+      Print("Project 90: Insufficient swing data.");
       return;
    }
-
-   lastM15Bar = closedBar;
-
-   string h4Trend = GetTrend(h4Fast, h4Slow, PERIOD_H4);
-   string h1Trend = GetTrend(h1Fast, h1Slow, PERIOD_H1);
 
    string structure = GetMarketStructure(
       latestHigh, previousHigh,
       latestLow, previousLow
    );
 
-   string sweep = CheckLiquiditySweep(
-      latestHigh, latestLow
-   );
+   int sweep = CheckLiquiditySweep(latestHigh, latestLow);
+   int confirmation = CheckM5Confirmation();
 
-   double atr = 0;
+   int direction = 0;
 
-   if(!GetIndicatorValue(h1ATR, 1, atr))
-      atr = 0;
+   if(h4Trend == "BULLISH")
+      direction = 1;
 
-   MqlTick tick;
+   if(h4Trend == "BEARISH")
+      direction = -1;
 
-   if(!SymbolInfoTick(InpSymbol, tick))
+   int score = 0;
+
+   score += 20; // H4 trend
+   score += 20; // H1 trend
+
+   if((direction == 1 && structure == "BULLISH") ||
+      (direction == -1 && structure == "BEARISH"))
+      score += 20;
+
+   if(sweep == direction)
+      score += 20;
+
+   if(confirmation == direction)
+      score += 20;
+
+   datetime setupBar = iTime(InpSymbol, PERIOD_M15, 1);
+
+   if(setupBar == 0)
       return;
 
-   double point = SymbolInfoDouble(InpSymbol, SYMBOL_POINT);
-
-   if(point <= 0)
-      return;
-
-   double spread = (tick.ask - tick.bid) / point;
-
-   Print("========== PROJECT 90 v0.30 ==========");
+   Print("========== PROJECT 90 v0.40 ==========");
    Print("H4 Trend: ", h4Trend);
    Print("H1 Trend: ", h1Trend);
-   Print("Market Structure: ", structure);
-   Print("Latest Swing High: ", latestHigh);
-   Print("Previous Swing High: ", previousHigh);
-   Print("Latest Swing Low: ", latestLow);
-   Print("Previous Swing Low: ", previousLow);
-   Print("Liquidity: ", sweep);
+   Print("Structure: ", structure);
+   Print("M15 Sweep: ", sweep);
+   Print("M5 Confirmation: ", confirmation);
+   Print("Signal Score: ", score, "/100");
+
+   if(sweep == direction &&
+      confirmation == direction &&
+      score >= InpMinSignalScore &&
+      setupBar != lastSignalM15Bar)
+   {
+      string signal = direction == 1 ? "BUY SIGNAL" : "SELL SIGNAL";
+
+      Print("PROJECT 90: ", signal);
+      Print("Research signal only - NO ORDER PLACED.");
+
+      lastSignalM15Bar = setupBar;
+   }
+   else
+   {
+      Print("PROJECT 90: NO VALID ENTRY.");
+   }
+
+   double atr = 0;
+   GetIndicatorValue(h1ATR, 1, atr);
+
    Print("H1 ATR: ", atr);
-   Print("Spread (points): ", spread);
-   Print("Monitoring only - NO ORDERS.");
    Print("======================================");
 }
