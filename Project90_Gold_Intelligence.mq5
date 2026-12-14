@@ -175,8 +175,12 @@ string GetMarketStructure(double latestHigh,
 //+------------------------------------------------------------------+
 //| M15 liquidity sweep                                              |
 //+------------------------------------------------------------------+
-int CheckLiquiditySweep(double swingHigh, double swingLow)
+int CheckLiquiditySweep(double swingHigh,
+                        double swingLow,
+                        datetime &sweepCloseTime)
 {
+   sweepCloseTime = 0;
+
    MqlRates candle[];
    ArraySetAsSeries(candle, true);
 
@@ -185,11 +189,17 @@ int CheckLiquiditySweep(double swingHigh, double swingLow)
 
    if(candle[0].high > swingHigh &&
       candle[0].close < swingHigh)
+   {
+      sweepCloseTime = candle[0].time + PeriodSeconds(PERIOD_M15);
       return -1;
+   }
 
    if(candle[0].low < swingLow &&
       candle[0].close > swingLow)
+   {
+      sweepCloseTime = candle[0].time + PeriodSeconds(PERIOD_M15);
       return 1;
+   }
 
    return 0;
 }
@@ -197,12 +207,18 @@ int CheckLiquiditySweep(double swingHigh, double swingLow)
 //+------------------------------------------------------------------+
 //| M5 breakout confirmation                                         |
 //+------------------------------------------------------------------+
-int CheckM5Confirmation()
+int CheckM5Confirmation(datetime sweepCloseTime)
 {
+   if(sweepCloseTime <= 0)
+      return 0;
+
    MqlRates candles[];
    ArraySetAsSeries(candles, true);
 
    if(CopyRates(InpSymbol, PERIOD_M5, 1, 2, candles) != 2)
+      return 0;
+
+   if(candles[0].time < sweepCloseTime)
       return 0;
 
    if(candles[0].close > candles[1].high)
@@ -752,8 +768,12 @@ void OnTimer()
       latestLow, previousLow
    );
 
-   int sweep = CheckLiquiditySweep(latestHigh, latestLow);
-   int confirmation = CheckM5Confirmation();
+   datetime sweepCloseTime = 0;
+
+int sweep = CheckLiquiditySweep(
+   latestHigh, latestLow, sweepCloseTime);
+
+int confirmation = CheckM5Confirmation(sweepCloseTime);
 
    int direction = 0;
 
