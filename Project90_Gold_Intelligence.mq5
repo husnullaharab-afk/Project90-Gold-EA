@@ -1,44 +1,61 @@
 
 #property strict
-#property version   "0.20"
-#property description "Project 90 - Gold Intelligence"
+#property version   "0.30"
+#property description "Project 90 - Gold Market Structure Engine"
 
 input string InpSymbol = "GOLD#";
 input int InpFastEMA = 50;
 input int InpSlowEMA = 200;
 input int InpATRPeriod = 14;
-input int InpSwingLookback = 80;
+input int InpSwingLookback = 150;
 input int InpTimerSeconds = 60;
 
-int h4Fast = INVALID_HANDLE;
-int h4Slow = INVALID_HANDLE;
-int h1Fast = INVALID_HANDLE;
-int h1Slow = INVALID_HANDLE;
-int h1ATR  = INVALID_HANDLE;
+int h4Fast, h4Slow;
+int h1Fast, h1Slow;
+int h1ATR;
 
-bool GetValue(int handle, double &value)
+datetime lastM15Bar = 0;
+
+bool GetIndicatorValue(int handle, int shift, double &value)
 {
-   double buffer[1];
+   double buffer[];
+   ArraySetAsSeries(buffer, true);
 
-   if(CopyBuffer(handle, 0, 1, 1, buffer) != 1)
+   if(CopyBuffer(handle, 0, shift, 1, buffer) != 1)
       return false;
 
    value = buffer[0];
    return true;
 }
 
-string GetTrend(double close, double fast, double slow)
+string GetTrend(int fastHandle, int slowHandle)
 {
-   if(close > fast && fast > slow)
+   double fast, slow;
+
+   if(!GetIndicatorValue(fastHandle, 1, fast))
+      return "DATA ERROR";
+
+   if(!GetIndicatorValue(slowHandle, 1, slow))
+      return "DATA ERROR";
+
+   double closePrice = iClose(InpSymbol, PERIOD_H1, 1);
+
+   if(closePrice == 0)
+      return "NO DATA";
+
+   if(closePrice > fast && fast > slow)
       return "BULLISH";
 
-   if(close < fast && fast < slow)
+   if(closePrice < fast && fast < slow)
       return "BEARISH";
 
    return "NEUTRAL";
 }
 
-bool FindSwings(double &swingHigh, double &swingLow)
+bool FindSwings(double &latestHigh,
+                double &previousHigh,
+                double &latestLow,
+                double &previousLow)
 {
    MqlRates rates[];
 
@@ -47,7 +64,7 @@ bool FindSwings(double &swingHigh, double &swingLow)
    int copied = CopyRates(
       InpSymbol,
       PERIOD_H1,
-      2,
+      1,
       InpSwingLookback,
       rates
    );
@@ -55,8 +72,13 @@ bool FindSwings(double &swingHigh, double &swingLow)
    if(copied < 10)
       return false;
 
-   swingHigh = 0.0;
-   swingLow = 0.0;
+   int highCount = 0;
+   int lowCount = 0;
+
+   latestHigh = 0;
+   previousHigh = 0;
+   latestLow = 0;
+   previousLow = 0;
 
    for(int i = 2; i < copied - 2; i++)
    {
@@ -72,44 +94,82 @@ bool FindSwings(double &swingHigh, double &swingLow)
          rates[i].low < rates[i+1].low &&
          rates[i].low < rates[i+2].low;
 
-      if(swingHigh == 0.0 && isHigh)
-         swingHigh = rates[i].high;
+      if(isHigh && highCount < 2)
+      {
+         if(highCount == 0)
+            latestHigh = rates[i].high;
+         else
+            previousHigh = rates[i].high;
 
-      if(swingLow == 0.0 && isLow)
-         swingLow = rates[i].low;
+         highCount++;
+      }
 
-      if(swingHigh > 0.0 && swingLow > 0.0)
-         return true;
+      if(isLow && lowCount < 2)
+      {
+         if(lowCount == 0)
+            latestLow = rates[i].low;
+         else
+            previousLow = rates[i].low;
+
+         lowCount++;
+      }
+
+      if(highCount == 2 && lowCount == 2)
+         break;
    }
 
-   return (swingHigh > 0.0 && swingLow > 0.0);
+   return (highCount == 2 && lowCount == 2);
 }
 
-string CheckLiquiditySweep(double swingHigh, double swingLow)
+string GetMarketStructure(double latestHigh,
+                          double previousHigh,
+                          double latestLow,
+                          double previousLow)
+{
+   bool higherHigh = latestHigh > previousHigh;
+   bool higherLow  = latestLow > previousLow;
+   bool lowerHigh  = latestHigh < previousHigh;
+   bool lowerLow   = latestLow < previousLow;
+
+   if(higherHigh && higherLow)
+      return "BULLISH STRUCTURE: HH + HL";
+
+   if(lowerHigh && lowerLow)
+      return "BEARISH STRUCTURE: LH + LL";
+
+   if(higherHigh && lowerLow)
+      return "EXPANDING STRUCTURE";
+
+   if(lowerHigh && higherLow)
+      return "CONTRACTING STRUCTURE";
+
+   return "MIXED STRUCTURE";
+}
+
+string CheckLiquiditySweep(double swingHigh,
+                           double swingLow)
 {
    MqlRates candle[];
 
-   ArraySetAsSeries(candle, true);
-
    if(CopyRates(InpSymbol, PERIOD_M15, 1, 1, candle) != 1)
-      return "DATA UNAVAILABLE";
-
-   if(candle[0].low < swingLow &&
-      candle[0].close > swingLow)
-      return "POTENTIAL BULLISH SWEEP";
+      return "NO M15 DATA";
 
    if(candle[0].high > swingHigh &&
       candle[0].close < swingHigh)
-      return "POTENTIAL BEARISH SWEEP";
+      return "BEARISH LIQUIDITY SWEEP";
 
-   return "NO SWEEP DETECTED";
+   if(candle[0].low < swingLow &&
+      candle[0].close > swingLow)
+      return "BULLISH LIQUIDITY SWEEP";
+
+   return "NO SWEEP";
 }
 
 int OnInit()
 {
    if(!SymbolSelect(InpSymbol, true))
    {
-      Print("Project 90: Symbol unavailable: ", InpSymbol);
+      Print("Project 90: Symbol selection failed.");
       return INIT_FAILED;
    }
 
@@ -139,8 +199,10 @@ int OnInit()
 
    EventSetTimer(InpTimerSeconds);
 
-   Print("PROJECT 90 v0.20 INITIALIZED");
-   Print("Monitoring only. Automatic trading disabled.");
+   Print("PROJECT 90 v0.30 INITIALIZED");
+   Print("Market Structure Engine active.");
+   Print("Symbol: ", InpSymbol);
+   Print("Monitoring only - no live orders.");
 
    return INIT_SUCCEEDED;
 }
@@ -149,88 +211,74 @@ void OnDeinit(const int reason)
 {
    EventKillTimer();
 
-   if(h4Fast != INVALID_HANDLE) IndicatorRelease(h4Fast);
-   if(h4Slow != INVALID_HANDLE) IndicatorRelease(h4Slow);
-   if(h1Fast != INVALID_HANDLE) IndicatorRelease(h1Fast);
-   if(h1Slow != INVALID_HANDLE) IndicatorRelease(h1Slow);
-   if(h1ATR != INVALID_HANDLE) IndicatorRelease(h1ATR);
+   IndicatorRelease(h4Fast);
+   IndicatorRelease(h4Slow);
+   IndicatorRelease(h1Fast);
+   IndicatorRelease(h1Slow);
+   IndicatorRelease(h1ATR);
 
-   Print("PROJECT 90 STOPPED");
+   Print("Project 90 stopped.");
 }
 
 void OnTimer()
 {
-   double h4FastValue, h4SlowValue;
-   double h1FastValue, h1SlowValue, atrValue;
+   datetime closedBar = iTime(InpSymbol, PERIOD_M15, 1);
 
-   if(!GetValue(h4Fast, h4FastValue) ||
-      !GetValue(h4Slow, h4SlowValue) ||
-      !GetValue(h1Fast, h1FastValue) ||
-      !GetValue(h1Slow, h1SlowValue) ||
-      !GetValue(h1ATR, atrValue))
+   if(closedBar == 0 || closedBar == lastM15Bar)
+      return;
+
+   double latestHigh, previousHigh;
+   double latestLow, previousLow;
+
+   if(!FindSwings(latestHigh, previousHigh,
+                  latestLow, previousLow))
    {
-      Print("Project 90: Waiting for indicator data.");
+      Print("Project 90: Waiting for sufficient H1 swing data.");
       return;
    }
 
-   double h4Close = iClose(InpSymbol, PERIOD_H4, 1);
-   double h1Close = iClose(InpSymbol, PERIOD_H1, 1);
+   lastM15Bar = closedBar;
 
-   if(h4Close <= 0 || h1Close <= 0)
-   {
-      Print("Project 90: Waiting for candle data.");
+   string h4Trend = GetTrend(h4Fast, h4Slow);
+   string h1Trend = GetTrend(h1Fast, h1Slow);
+
+   string structure = GetMarketStructure(
+      latestHigh, previousHigh,
+      latestLow, previousLow
+   );
+
+   string sweep = CheckLiquiditySweep(
+      latestHigh, latestLow
+   );
+
+   double atr;
+
+   if(!GetIndicatorValue(h1ATR, 1, atr))
+      atr = 0;
+
+   MqlTick tick;
+
+   if(!SymbolInfoTick(InpSymbol, tick))
       return;
-   }
 
    double point = SymbolInfoDouble(InpSymbol, SYMBOL_POINT);
-   double bid = SymbolInfoDouble(InpSymbol, SYMBOL_BID);
-   double ask = SymbolInfoDouble(InpSymbol, SYMBOL_ASK);
 
-   if(point <= 0 || bid <= 0 || ask <= 0)
-   {
-      Print("Project 90: Invalid market prices.");
+   if(point <= 0)
       return;
-   }
 
-   double spread = (ask - bid) / point;
+   double spread = (tick.ask - tick.bid) / point;
 
-   double swingHigh, swingLow;
-
-   if(!FindSwings(swingHigh, swingLow))
-   {
-      Print("Project 90: Waiting for confirmed H1 swings.");
-      return;
-   }
-
-   string h4Trend = GetTrend(
-      h4Close, h4FastValue, h4SlowValue
-   );
-
-   string h1Trend = GetTrend(
-      h1Close, h1FastValue, h1SlowValue
-   );
-
-   string liquidity = CheckLiquiditySweep(
-      swingHigh, swingLow
-   );
-
-   int digits = (int)SymbolInfoInteger(
-      InpSymbol, SYMBOL_DIGITS
-   );
-
-   Print("========== PROJECT 90 v0.20 ==========");
-   Print("Symbol: ", InpSymbol);
+   Print("========== PROJECT 90 v0.30 ==========");
    Print("H4 Trend: ", h4Trend);
    Print("H1 Trend: ", h1Trend);
-   Print("H1 Swing High: ",
-         DoubleToString(swingHigh, digits));
-   Print("H1 Swing Low: ",
-         DoubleToString(swingLow, digits));
-   Print("M15 Liquidity: ", liquidity);
-   Print("H1 ATR: ", DoubleToString(atrValue, digits));
-   Print("Spread Points: ", DoubleToString(spread, 1));
-   Print("Bid: ", DoubleToString(bid, digits));
-   Print("Ask: ", DoubleToString(ask, digits));
-   Print("TRADING: DISABLED");
+   Print("Market Structure: ", structure);
+   Print("Latest Swing High: ", latestHigh);
+   Print("Previous Swing High: ", previousHigh);
+   Print("Latest Swing Low: ", latestLow);
+   Print("Previous Swing Low: ", previousLow);
+   Print("Liquidity: ", sweep);
+   Print("H1 ATR: ", atr);
+   Print("Spread (points): ", spread);
+   Print("Monitoring only - NO ORDERS.");
    Print("======================================");
 }
