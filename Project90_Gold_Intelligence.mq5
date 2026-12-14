@@ -230,11 +230,24 @@ int GetWeekKey(datetime value)
    MqlDateTime dt;
    TimeToStruct(value, dt);
 
-   int dayOfYear = dt.day_of_year;
-   int weekNumber = (dayOfYear + 6 - dt.day_of_week) / 7;
+   int isoDay = (dt.day_of_week == 0)
+      ? 7
+      : dt.day_of_week;
 
-   return dt.year * 100 + weekNumber;
+   datetime thursday = value +
+      (4 - isoDay) * 86400;
+
+   MqlDateTime thursdayDate;
+   TimeToStruct(thursday, thursdayDate);
+
+   int weekNumber =
+      (thursdayDate.day_of_year - 1) / 7 + 1;
+
+   return thursdayDate.year * 100 + weekNumber;
 }
+
+
+
 
 //+------------------------------------------------------------------+
 //| Initialize risk tracking                                         |
@@ -243,7 +256,6 @@ int GetWeekKey(datetime value)
 void UpdateRiskPeriods()
 {
    datetime now = TimeCurrent();
-
    int dayKey = GetDayKey(now);
    int weekKey = GetWeekKey(now);
 
@@ -257,39 +269,31 @@ void UpdateRiskPeriods()
    }
 
    string base = riskStoragePrefix +
-                 IntegerToString((int)AccountInfoInteger(ACCOUNT_LOGIN)) +
-                 "_" + InpSymbol + "_";
+      IntegerToString((int)AccountInfoInteger(ACCOUNT_LOGIN)) +
+      "_" + InpSymbol + "_";
 
-   string dayKeyName   = base + "DAY_KEY";
+   string dayKeyName = base + "DAY_KEY";
    string dayEquityName = base + "DAY_EQUITY";
-   string dayLockName  = base + "DAY_LOCK";
+   string dayLockName = base + "DAY_LOCK";
 
-   string weekKeyName   = base + "WEEK_KEY";
+   string weekKeyName = base + "WEEK_KEY";
    string weekEquityName = base + "WEEK_EQUITY";
-   string weekLockName  = base + "WEEK_LOCK";
+   string weekLockName = base + "WEEK_LOCK";
 
    // DAILY STATE
    if(GlobalVariableCheck(dayKeyName))
    {
-      double savedDayKey;
+      double savedKey;
 
-      if(!GlobalVariableGet(dayKeyName, savedDayKey))
+      if(!GlobalVariableGet(dayKeyName, savedKey))
       {
          riskReady = false;
          Print("RISK ERROR: Cannot read daily key.");
          return;
       }
 
-      if((int)savedDayKey == dayKey)
+      if((int)savedKey == dayKey)
       {
-         if(!GlobalVariableCheck(dayEquityName) ||
-            !GlobalVariableCheck(dayLockName))
-         {
-            riskReady = false;
-            Print("RISK ERROR: Daily state incomplete.");
-            return;
-         }
-
          double savedEquity, savedLock;
 
          if(!GlobalVariableGet(dayEquityName, savedEquity) ||
@@ -314,21 +318,13 @@ void UpdateRiskPeriods()
             GlobalVariableSet(dayKeyName, dayKey) == 0)
          {
             riskReady = false;
-            Print("RISK ERROR: Cannot save new daily state.");
+            Print("RISK ERROR: Cannot save daily state.");
             return;
          }
       }
    }
    else
    {
-      if(GlobalVariableCheck(dayEquityName) ||
-         GlobalVariableCheck(dayLockName))
-      {
-         riskReady = false;
-         Print("RISK ERROR: Incomplete daily storage.");
-         return;
-      }
-
       dayStartEquity = equity;
       dailyRiskLocked = false;
 
@@ -337,8 +333,79 @@ void UpdateRiskPeriods()
          GlobalVariableSet(dayKeyName, dayKey) == 0)
       {
          riskReady = false;
+         Print("RISK ERROR: Daily initialization failed.");
+         return;
+      }
+   }
 
+   // WEEKLY STATE
+   if(GlobalVariableCheck(weekKeyName))
+   {
+      double savedKey;
+
+      if(!GlobalVariableGet(weekKeyName, savedKey))
+      {
+         riskReady = false;
+         Print("RISK ERROR: Cannot read weekly key.");
+         return;
+      }
+
+      if((int)savedKey == weekKey)
+      {
+         double savedEquity, savedLock;
+
+         if(!GlobalVariableGet(weekEquityName, savedEquity) ||
+            !GlobalVariableGet(weekLockName, savedLock) ||
+            savedEquity <= 0)
+         {
+            riskReady = false;
+            Print("RISK ERROR: Invalid weekly state.");
+            return;
+         }
+
+         weekStartEquity = savedEquity;
+         weeklyRiskLocked = (savedLock >= 1);
+      }
+      else
+      {
+         weekStartEquity = equity;
+         weeklyRiskLocked = false;
+
+         if(GlobalVariableSet(weekEquityName, equity) == 0 ||
+            GlobalVariableSet(weekLockName, 0) == 0 ||
+            GlobalVariableSet(weekKeyName, weekKey) == 0)
+         {
+            riskReady = false;
+            Print("RISK ERROR: Cannot save weekly state.");
+            return;
+         }
+      }
+   }
+   else
+   {
+      weekStartEquity = equity;
+      weeklyRiskLocked = false;
+
+      if(GlobalVariableSet(weekEquityName, equity) == 0 ||
+         GlobalVariableSet(weekLockName, 0) == 0 ||
+         GlobalVariableSet(weekKeyName, weekKey) == 0)
+      {
+         riskReady = false;
+         Print("RISK ERROR: Weekly initialization failed.");
+         return;
+      }
+   }
+
+   currentDay = dayKey;
+   currentWeek = weekKey;
+   riskReady = true;
+
+   GlobalVariablesFlush();
+
+   Print("Project 90: Persistent risk state loaded.");
 }
+
+
 
 //+------------------------------------------------------------------+
 //| Daily drawdown percentage                                        |
@@ -396,11 +463,16 @@ int CountSymbolPositions()
 //+------------------------------------------------------------------+
 //| Calculate hypothetical lot size using stop-loss price           |
 //+------------------------------------------------------------------+
+
 double CalculateRiskVolume(ENUM_ORDER_TYPE orderType,
                            double entryPrice,
                            double stopLossPrice)
 {
    if(entryPrice <= 0 || stopLossPrice <= 0)
+      return 0;
+
+   if(orderType != ORDER_TYPE_BUY &&
+      orderType != ORDER_TYPE_SELL)
       return 0;
 
    if(orderType == ORDER_TYPE_BUY &&
@@ -412,6 +484,9 @@ double CalculateRiskVolume(ENUM_ORDER_TYPE orderType,
       return 0;
 
    double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+
+   if(equity <= 0 || InpRiskPercent <= 0)
+      return 0;
 
    double riskMoney = equity * InpRiskPercent / 100.0;
 
@@ -434,33 +509,42 @@ double CalculateRiskVolume(ENUM_ORDER_TYPE orderType,
    double rawVolume = riskMoney / lossForOneLot;
 
    double step = SymbolInfoDouble(
-      InpSymbol, SYMBOL_VOLUME_STEP
-   );
+      InpSymbol, SYMBOL_VOLUME_STEP);
 
    double minVolume = SymbolInfoDouble(
-      InpSymbol, SYMBOL_VOLUME_MIN
-   );
+      InpSymbol, SYMBOL_VOLUME_MIN);
 
    double maxVolume = SymbolInfoDouble(
-      InpSymbol, SYMBOL_VOLUME_MAX
-   );
+      InpSymbol, SYMBOL_VOLUME_MAX);
 
-   if(step <= 0 || minVolume <= 0 || maxVolume <= 0)
+   if(step <= 0 || minVolume <= 0 || maxVolume < minVolume)
       return 0;
 
    double volume = MathFloor(rawVolume / step) * step;
 
+   volume = MathMin(volume, maxVolume);
+
    if(volume < minVolume)
       return 0;
 
-   volume = MathMin(volume, maxVolume);
+   int volumeDigits = 0;
+   double tempStep = step;
 
-   return NormalizeDouble(volume, 8);
+   while(volumeDigits < 8 &&
+         MathAbs(tempStep - MathRound(tempStep)) > 0.00000001)
+   {
+      tempStep *= 10.0;
+      volumeDigits++;
+   }
+
+   return NormalizeDouble(volume, volumeDigits);
 }
+
 
 //+------------------------------------------------------------------+
 //| Risk permission                                                  |
 //+------------------------------------------------------------------+
+
 
 bool RiskPermission()
 {
@@ -471,11 +555,7 @@ bool RiskPermission()
    }
 
    UpdateRiskPeriods();
-if(!riskReady)
-{
-   Print("Project 90: Monitoring stopped - risk state unavailable.");
-   return;
-}
+
    if(!riskReady)
    {
       Print("RISK BLOCK: Risk state recovery failed.");
@@ -495,16 +575,28 @@ if(!riskReady)
    if(dailyDD >= InpDailyLossLimit)
    {
       dailyRiskLocked = true;
-      GlobalVariableSet(dayLockName, 1);
-      GlobalVariablesFlush();
+
+      if(GlobalVariableSet(dayLockName, 1) == 0)
+      {
+         riskReady = false;
+         Print("RISK ERROR: Cannot save daily lock.");
+         return false;
+      }
    }
 
    if(weeklyDD >= InpWeeklyLossLimit)
    {
       weeklyRiskLocked = true;
-      GlobalVariableSet(weekLockName, 1);
-      GlobalVariablesFlush();
+
+      if(GlobalVariableSet(weekLockName, 1) == 0)
+      {
+         riskReady = false;
+         Print("RISK ERROR: Cannot save weekly lock.");
+         return false;
+      }
    }
+
+   GlobalVariablesFlush();
 
    if(dailyRiskLocked)
    {
@@ -527,20 +619,26 @@ if(!riskReady)
    return true;
 }
 
+
 //+------------------------------------------------------------------+
 //| Initialization                                                   |
 //+------------------------------------------------------------------+
 int OnInit()
 {
-   if(InpTimerSeconds < 1 ||
-      InpSwingLookback < 10 ||
-      InpMinSignalScore < 1 ||
-      InpMinSignalScore > 100 ||
-      InpRiskPercent <= 0 ||
-      InpDailyLossLimit <= 0 ||
-      InpWeeklyLossLimit <= 0 ||
-      InpMaxPositions < 1)
-      return INIT_PARAMETERS_INCORRECT;
+ 
+if(InpTimerSeconds < 1 ||
+   InpSwingLookback < 10 ||
+   InpMinSignalScore < 1 ||
+   InpMinSignalScore > 100 ||
+   InpRiskPercent <= 0 ||
+   InpDailyLossLimit <= 0 ||
+   InpWeeklyLossLimit <= 0 ||
+   InpMaxPositions < 1 ||
+   InpATRPeriod < 2 ||
+   InpFastEMA < 2 ||
+   InpSlowEMA <= InpFastEMA ||
+   InpMaxSpreadPoints <= 0)
+  return INIT_PARAMETERS_INCORRECT;
 
    if(!SymbolSelect(InpSymbol, true))
       return INIT_FAILED;
@@ -580,7 +678,7 @@ if(!riskReady)
    if(!EventSetTimer(InpTimerSeconds))
       return INIT_FAILED;
 
-   Print("PROJECT 90 v0.50 INITIALIZED");
+   Print("PROJECT 90 v0.60 INITIALIZED");
    Print("Risk Management Engine active.");
    Print("Monitoring only - NO LIVE ORDERS.");
 
@@ -609,7 +707,11 @@ void OnDeinit(const int reason)
 void OnTimer()
 {
    UpdateRiskPeriods();
-
+   if(!riskReady)
+   {
+      Print("Project 90: Monitoring stopped - risk state unavailable.");
+      return;
+   }
    datetime currentM5Bar = iTime(InpSymbol, PERIOD_M5, 1);
 
    if(currentM5Bar == 0 || currentM5Bar == lastM5Bar)
@@ -623,7 +725,7 @@ void OnTimer()
    double dailyDD = GetDailyDrawdown();
    double weeklyDD = GetWeeklyDrawdown();
 
-   Print("========== PROJECT 90 v0.50 ==========");
+   Print("========== PROJECT 90 v0.60 ==========");
    Print("H4 Trend: ", h4Trend);
    Print("H1 Trend: ", h1Trend);
    Print("Daily Drawdown: ", dailyDD, "%");
