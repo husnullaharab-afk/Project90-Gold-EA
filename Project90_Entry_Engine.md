@@ -1,69 +1,110 @@
 
-# PROJECT 90 — ENTRY CONFIRMATION ENGINE
+# PROJECT 90 — ENTRY ENGINE
+## Version 0.40
 
-## 1. Purpose
-Identify high-quality GOLD# entry opportunities using multi-timeframe confirmation.
+### 1. Purpose
+Identify high-quality Gold trading opportunities using multi-timeframe confirmation.
 
-## 2. Bullish Entry Conditions
+Symbol: GOLD#
+Broker: XM Global
+Execution platform: MetaTrader 5
 
-All required conditions must be satisfied:
+### 2. Timeframe Responsibilities
 
-1. H4 market direction is bullish.
-2. H1 market structure supports bullish continuation or reversal.
-3. Price reaches a relevant support or liquidity area.
-4. A bullish liquidity sweep or valid rejection is detected.
-5. M15 confirms a bullish structural shift.
-6. M5 provides a completed-candle entry trigger.
-7. Stop-loss placement is technically valid.
-8. Spread and execution conditions are acceptable.
+- H4: Primary market direction.
+- H1: Trend and market structure.
+- M15: Setup confirmation.
+- M5: Entry confirmation.
 
-## 3. Bearish Entry Conditions
+### 3. Trend Alignment
 
-Apply the reverse conditions:
+BUY conditions:
+- H4 trend bullish.
+- H1 trend bullish.
+- Price structure supports higher highs and higher lows.
 
-1. H4 market direction is bearish.
-2. H1 structure supports bearish continuation or reversal.
-3. Price reaches a relevant resistance or liquidity area.
-4. A bearish liquidity sweep or valid rejection is detected.
-5. M15 confirms a bearish structural shift.
-6. M5 provides a completed-candle entry trigger.
-7. Stop-loss placement is technically valid.
-8. Spread and execution conditions are acceptable.
+SELL conditions:
+- H4 trend bearish.
+- H1 trend bearish.
+- Price structure supports lower highs and lower lows.
 
-## 4. Setup Scoring
+If H4 and H1 disagree, no trade.
 
-Initial research scoring model:
+### 4. M15 Setup
 
-- Higher timeframe direction: 20 points.
-- Market structure: 20 points.
-- Liquidity conditions: 20 points.
-- Entry confirmation: 20 points.
-- Volatility and execution: 20 points.
+BUY setup:
+- Price approaches a meaningful support or demand area.
+- Bullish liquidity sweep or confirmed bullish structure break.
+- M15 candle closes with bullish confirmation.
 
-Maximum score: 100.
+SELL setup:
+- Price approaches a meaningful resistance or supply area.
+- Bearish liquidity sweep or confirmed bearish structure break.
+- M15 candle closes with bearish confirmation.
 
-Initial research threshold: 80 points.
+### 5. M5 Entry Confirmation
 
-This threshold must be tested and optimized using historical and out-of-sample data.
+BUY:
+- Bullish break of short-term structure.
+- Candle closes above the relevant swing high.
+- Entry only after confirmation.
 
-## 5. Trade Rejection Conditions
+SELL:
+- Bearish break of short-term structure.
+- Candle closes below the relevant swing low.
+- Entry only after confirmation.
 
-Reject a setup when:
+No entry based on an unfinished candle.
 
-- Higher timeframe conditions conflict.
-- Structural confirmation is missing.
-- The entry signal is incomplete.
-- Spread is excessive.
-- Stop-loss placement is invalid.
-- Risk limits prevent a new position.
-- Market data is unavailable.
+### 6. Signal Scoring
 
-## 6. Execution Principle
+Maximum score: 100 points.
 
-Never enter based on a single indicator or isolated signal.
+- H4 trend alignment: 20
+- H1 trend alignment: 20
+- Market structure: 20
+- M15 setup: 15
+- Liquidity confirmation: 10
+- M5 entry confirmation: 15
 
-Every entry must pass the strategy, liquidity, structure, and risk checks.
+Minimum research threshold: 80/100.
 
-## 7. Development Requirement
+A score does not guarantee a profitable trade.
 
-Log every accepted and rejected setup for later performance analysis.
+### 7. No-Trade Conditions
+
+- H4/H1 trend disagreement.
+- Missing or unreliable market data.
+- Excessive spread.
+- Abnormally high volatility.
+- No confirmed M15 setup.
+- No confirmed M5 entry.
+- Stop-loss cannot be placed logically.
+- Risk limits reached.
+
+### 8. Entry Rules
+
+- One entry per confirmed setup.
+- No repeated entries on the same signal.
+- No martingale.
+- No grid trading.
+- No averaging down.
+- No chasing missed entries.
+
+### 9. Risk Integration
+
+Initial research settings:
+- Risk per trade: 0.5%.
+- Maximum daily loss: 2%.
+- Maximum weekly loss: 5%.
+- Maximum simultaneous positions: 2.
+
+These settings require backtesting and broker contract validation.
+
+### 10. Execution Status
+
+Version 0.40 specification only.
+
+No live order execution is authorized by this document.
+
+All signals must be tested and validated before deployment.
