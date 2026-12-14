@@ -1,0 +1,763 @@
+//+------------------------------------------------------------------+
+//|                                     Project90_GoldIntelligence.mq5|
+//|                                    Project 90 - Gold Intelligence |
+//|                                    Monitoring Engine v1.00        |
+//+------------------------------------------------------------------+
+#property copyright "Project 90"
+#property version   "1.00"
+#property description "Project 90 - Gold Intelligence Monitoring Engine"
+#property strict
+
+//==============================================================
+// INPUT SETTINGS
+//==============================================================
+input string InpSymbol            = "GOLD#";
+input int    InpFastEMA           = 50;
+input int    InpSlowEMA           = 200;
+input int    InpATRPeriod         = 14;
+input int    InpSwingLookback     = 150;
+input int    InpTimerSeconds      = 30;
+input int    InpMinSignalScore    = 80;
+
+input double InpRiskPercent       = 0.5;   // reserved for execution layer
+input double InpDailyLossLimit    = 2.0;   // % of day-start equity
+input double InpWeeklyLossLimit   = 5.0;   // % of week-start equity
+input double InpMaxSpreadPoints   = 80.0;
+
+input int    InpMaxPositions      = 2;
+input long   InpMagicNumber       = 900001;
+
+input bool   InpVerbose           = false; // print full analysis every bar
+
+//==============================================================
+// GLOBAL STATE
+//==============================================================
+int h4Fast = INVALID_HANDLE;
+int h4Slow = INVALID_HANDLE;
+int h1Fast = INVALID_HANDLE;
+int h1Slow = INVALID_HANDLE;
+int h1ATR  = INVALID_HANDLE;
+
+datetime lastM5Bar          = 0;
+int      pendingSweepDir    = 0;
+datetime pendingSweepClose  = 0;
+
+double dayStartEquity  = 0;
+double weekStartEquity = 0;
+
+bool dailyRiskLocked  = false;
+bool weeklyRiskLocked = false;
+bool riskReady        = false;
+
+string riskStoragePrefix = "P90_GOLD_";
+
+//==============================================================
+// ENUMS (replaces fragile string comparisons)
+//==============================================================
+enum ENUM_TREND
+{
+   TREND_BULL    = 0,
+   TREND_BEAR    = 1,
+   TREND_NEUTRAL = 2,
+   TREND_ERROR   = 3
+};
+
+string TrendToString(ENUM_TREND t)
+{
+   switch(t)
+   {
+      case TREND_BULL:    return "BULLISH";
+      case TREND_BEAR:    return "BEARISH";
+      case TREND_NEUTRAL: return "NEUTRAL";
+      default:            return "ERROR";
+   }
+}
+
+//==============================================================
+// INDICATOR VALUE HELPER
+//==============================================================
+bool GetIndicatorValue(int handle, int shift, double &value)
+{
+   if(handle == INVALID_HANDLE)
+      return false;
+
+   double buf[];
+   ArraySetAsSeries(buf, true);
+
+   if(CopyBuffer(handle, 0, shift, 1, buf) != 1)
+      return false;
+
+   value = buf[0];
+   return true;
+}
+
+//==============================================================
+// TREND DETECTION
+//==============================================================
+ENUM_TREND GetTrend(int fastHandle, int slowHandle, ENUM_TIMEFRAMES tf)
+{
+   double fast = 0, slow = 0;
+
+   if(!GetIndicatorValue(fastHandle, 1, fast))
+      return TREND_ERROR;
+
+   if(!GetIndicatorValue(slowHandle, 1, slow))
+      return TREND_ERROR;
+
+   double closePrice = iClose(InpSymbol, tf, 1);
+   if(closePrice <= 0)
+      return TREND_ERROR;
+
+   if(closePrice > fast && fast > slow)
+      return TREND_BULL;
+
+   if(closePrice < fast && fast < slow)
+      return TREND_BEAR;
+
+   return TREND_NEUTRAL;
+}
+
+//==============================================================
+// H1 SWING DETECTION
+//==============================================================
+bool FindSwings(double &latestHigh, double &prevHigh,
+                double &latestLow,  double &prevLow)
+{
+   MqlRates rates[];
+   ArraySetAsSeries(rates, true);
+
+   int copied = CopyRates(InpSymbol, PERIOD_H1, 1,
+                          InpSwingLookback, rates);
+   if(copied < 10)
+      return false;
+
+   int highCount = 0, lowCount = 0;
+   latestHigh = prevHigh = latestLow = prevLow = 0;
+
+   for(int i = 2; i < copied - 2; i++)
+   {
+      bool isHigh =
+         rates[i].high > rates[i-1].high &&
+         rates[i].high > rates[i-2].high &&
+         rates[i].high > rates[i+1].high &&
+         rates[i].high > rates[i+2].high;
+
+      bool isLow =
+         rates[i].low < rates[i-1].low &&
+         rates[i].low < rates[i-2].low &&
+         rates[i].low < rates[i+1].low &&
+         rates[i].low < rates[i+2].low;
+
+      if(isHigh && highCount < 2)
+      {
+         if(highCount == 0) latestHigh = rates[i].high;
+         else               prevHigh   = rates[i].high;
+         highCount++;
+      }
+
+      if(isLow && lowCount < 2)
+      {
+         if(lowCount == 0) latestLow = rates[i].low;
+         else              prevLow   = rates[i].low;
+         lowCount++;
+      }
+
+      if(highCount == 2 && lowCount == 2)
+         break;
+   }
+
+   return (highCount == 2 && lowCount == 2);
+}
+
+//==============================================================
+// MARKET STRUCTURE
+//==============================================================
+ENUM_TREND GetMarketStructure(double latestHigh, double prevHigh,
+                              double latestLow,  double prevLow)
+{
+   bool hh = latestHigh > prevHigh;
+   bool hl = latestLow  > prevLow;
+   bool lh = latestHigh < prevHigh;
+   bool ll = latestLow  < prevLow;
+
+   if(hh && hl) return TREND_BULL;
+   if(lh && ll) return TREND_BEAR;
+   return TREND_NEUTRAL;
+}
+
+//==============================================================
+// M15 LIQUIDITY SWEEP
+//==============================================================
+int CheckLiquiditySweep(double swingHigh, double swingLow,
+                        datetime &sweepCloseTime)
+{
+   sweepCloseTime = 0;
+
+   MqlRates c[];
+   ArraySetAsSeries(c, true);
+
+   if(CopyRates(InpSymbol, PERIOD_M15, 1, 1, c) != 1)
+      return 0;
+
+   // Bearish sweep: wick above swing high, close back below
+   if(c[0].high > swingHigh && c[0].close < swingHigh)
+   {
+      sweepCloseTime = c[0].time + PeriodSeconds(PERIOD_M15);
+      return -1;
+   }
+
+   // Bullish sweep: wick below swing low, close back above
+   if(c[0].low < swingLow && c[0].close > swingLow)
+   {
+      sweepCloseTime = c[0].time + PeriodSeconds(PERIOD_M15);
+      return 1;
+   }
+
+   return 0;
+}
+
+//==============================================================
+// M5 BREAKOUT CONFIRMATION
+//==============================================================
+int CheckM5Confirmation(int sweepDir, datetime sweepCloseTime)
+{
+   if(sweepCloseTime <= 0 || sweepDir == 0)
+      return 0;
+
+   MqlRates c[];
+   ArraySetAsSeries(c, true);
+
+   int copied = CopyRates(InpSymbol, PERIOD_M5, 1, 100, c);
+   if(copied < 10)
+      return 0;
+
+   // Latest closed M5 bar must have opened at or after sweep close
+   if(c[0].time < sweepCloseTime)
+      return 0;
+
+   double swingLevel = 0;
+   bool found = false;
+
+   for(int i = 3; i < copied - 2; i++)
+   {
+      if(c[i].time < sweepCloseTime)
+         break;
+
+      if(sweepDir == 1)
+      {
+         bool isHigh =
+            c[i].high > c[i-1].high &&
+            c[i].high > c[i-2].high &&
+            c[i].high > c[i+1].high &&
+            c[i].high > c[i+2].high;
+         if(isHigh) { swingLevel = c[i].high; found = true; break; }
+      }
+      else if(sweepDir == -1)
+      {
+         bool isLow =
+            c[i].low < c[i-1].low &&
+            c[i].low < c[i-2].low &&
+            c[i].low < c[i+1].low &&
+            c[i].low < c[i+2].low;
+         if(isLow) { swingLevel = c[i].low; found = true; break; }
+      }
+   }
+
+   if(!found)
+      return 0;
+
+   if(sweepDir ==  1 && c[0].close > swingLevel) return  1;
+   if(sweepDir == -1 && c[0].close < swingLevel) return -1;
+
+   return 0;
+}
+
+//==============================================================
+// CALENDAR KEYS (consistent, self-referential — not ISO)
+//==============================================================
+int GetDayKey(datetime t)
+{
+   MqlDateTime dt;
+   TimeToStruct(t, dt);
+   return dt.year * 1000 + dt.day_of_year;
+}
+
+int GetWeekKey(datetime t)
+{
+   MqlDateTime dt;
+   TimeToStruct(t, dt);
+
+   // Shift to Thursday of the same week (broker server time)
+   int isoDay = (dt.day_of_week == 0) ? 7 : dt.day_of_week;
+   datetime thursday = t - (isoDay - 4) * 86400;
+
+   MqlDateTime th;
+   TimeToStruct(thursday, th);
+
+   int weekNum = (th.day_of_year - 1) / 7 + 1;
+   return th.year * 100 + weekNum;
+}
+
+//==============================================================
+// SAFE GLOBAL VARIABLE HELPERS
+// (fixes the GlobalVariableSet == 0 false-failure bug)
+//==============================================================
+bool GVSet(double value, string name, double target)
+{
+   GlobalVariableSet(name, value);
+   double check = GlobalVariableGet(name);
+   return (MathAbs(check - target) < 1e-9);
+}
+
+bool GVSetInt(int value, string name)
+{
+   GlobalVariableSet(name, (double)value);
+   double check = GlobalVariableGet(name);
+   return ((int)check == value);
+}
+
+bool GVGetDouble(string name, double &value)
+{
+   if(!GlobalVariableCheck(name))
+      return false;
+   value = GlobalVariableGet(name);
+   return true;
+}
+
+//==============================================================
+// PERSISTENT RISK MANAGEMENT
+//==============================================================
+void UpdateRiskPeriods()
+{
+   riskReady = false;
+
+   datetime now = TimeCurrent();
+   int dayKey   = GetDayKey(now);
+   int weekKey  = GetWeekKey(now);
+
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(equity <= 0)
+   {
+      Print("RISK ERROR: Invalid account equity.");
+      return;
+   }
+
+   string base =
+      riskStoragePrefix +
+      IntegerToString((int)AccountInfoInteger(ACCOUNT_LOGIN)) +
+      "_" + InpSymbol + "_";
+
+   string dayKeyName   = base + "DAY_KEY";
+   string dayEqName    = base + "DAY_EQUITY";
+   string dayLockName  = base + "DAY_LOCK";
+   string weekKeyName  = base + "WEEK_KEY";
+   string weekEqName   = base + "WEEK_EQUITY";
+   string weekLockName = base + "WEEK_LOCK";
+
+   // ---------- DAILY ----------
+   double savedDayKey = 0;
+   bool   hasDayKey   = GVGetDouble(dayKeyName, savedDayKey);
+
+   if(!hasDayKey || (int)savedDayKey != dayKey)
+   {
+      dayStartEquity  = equity;
+      dailyRiskLocked = false;
+
+      if(!GVSetInt(dayKey, dayKeyName) ||
+         !GVSet(equity, dayEqName, equity) ||
+         !GVSetInt(0, dayLockName))
+      {
+         Print("RISK ERROR: Daily state save failed.");
+         return;
+      }
+   }
+   else
+   {
+      double savedEq = 0, savedLock = 0;
+      if(!GVGetDouble(dayEqName, savedEq) ||
+         !GVGetDouble(dayLockName, savedLock) ||
+         savedEq <= 0)
+      {
+         Print("RISK ERROR: Daily state invalid.");
+         return;
+      }
+      dayStartEquity  = savedEq;
+      dailyRiskLocked = (savedLock >= 1.0);
+   }
+
+   // ---------- WEEKLY ----------
+   double savedWeekKey = 0;
+   bool   hasWeekKey   = GVGetDouble(weekKeyName, savedWeekKey);
+
+   if(!hasWeekKey || (int)savedWeekKey != weekKey)
+   {
+      weekStartEquity  = equity;
+      weeklyRiskLocked = false;
+
+      if(!GVSetInt(weekKey, weekKeyName) ||
+         !GVSet(equity, weekEqName, equity) ||
+         !GVSetInt(0, weekLockName))
+      {
+         Print("RISK ERROR: Weekly state save failed.");
+         return;
+      }
+   }
+   else
+   {
+      double savedEq = 0, savedLock = 0;
+      if(!GVGetDouble(weekEqName, savedEq) ||
+         !GVGetDouble(weekLockName, savedLock) ||
+         savedEq <= 0)
+      {
+         Print("RISK ERROR: Weekly state invalid.");
+         return;
+      }
+      weekStartEquity  = savedEq;
+      weeklyRiskLocked = (savedLock >= 1.0);
+   }
+
+   GlobalVariablesFlush();
+   riskReady = true;
+   if(InpVerbose)
+      Print("Project 90: Risk state loaded.");
+}
+
+//==============================================================
+// DRAWDOWN CALCULATIONS
+//==============================================================
+double GetDailyDrawdown()
+{
+   if(dayStartEquity <= 0) return 0;
+   double eq = AccountInfoDouble(ACCOUNT_EQUITY);
+   return MathMax(0, (dayStartEquity - eq) / dayStartEquity * 100.0);
+}
+
+double GetWeeklyDrawdown()
+{
+   if(weekStartEquity <= 0) return 0;
+   double eq = AccountInfoDouble(ACCOUNT_EQUITY);
+   return MathMax(0, (weekStartEquity - eq) / weekStartEquity * 100.0);
+}
+
+//==============================================================
+// POSITION COUNT (filtered by magic number)
+//==============================================================
+int CountSymbolPositions()
+{
+   int count = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+
+      if(PositionGetString(POSITION_SYMBOL) == InpSymbol &&
+         PositionGetInteger(POSITION_MAGIC) == InpMagicNumber)
+         count++;
+   }
+   return count;
+}
+
+//==============================================================
+// RISK EVALUATION (pure — writes lock state, no permission return)
+//==============================================================
+void EvaluateRiskLocks()
+{
+   if(!riskReady) return;
+
+   double dailyDD  = GetDailyDrawdown();
+   double weeklyDD = GetWeeklyDrawdown();
+
+   string base =
+      riskStoragePrefix +
+      IntegerToString((int)AccountInfoInteger(ACCOUNT_LOGIN)) +
+      "_" + InpSymbol + "_";
+
+   if(dailyDD >= InpDailyLossLimit && !dailyRiskLocked)
+   {
+      dailyRiskLocked = true;
+      GVSetInt(1, base + "DAY_LOCK");
+      Print("RISK: Daily loss limit hit. Trading locked for today.");
+   }
+
+   if(weeklyDD >= InpWeeklyLossLimit && !weeklyRiskLocked)
+   {
+      weeklyRiskLocked = true;
+      GVSetInt(1, base + "WEEK_LOCK");
+      Print("RISK: Weekly loss limit hit. Trading locked for this week.");
+   }
+
+   GlobalVariablesFlush();
+}
+
+//==============================================================
+// RISK PERMISSION (pure read)
+//==============================================================
+bool IsRiskPermission()
+{
+   if(!riskReady)                       return false;
+   if(dailyRiskLocked)                  return false;
+   if(weeklyRiskLocked)                 return false;
+   if(CountSymbolPositions() >= InpMaxPositions) return false;
+   return true;
+}
+
+//==============================================================
+// INIT
+//==============================================================
+int OnInit()
+{
+   if(StringLen(InpSymbol) == 0 ||
+      InpTimerSeconds < 1 ||
+      InpSwingLookback < 10 ||
+      InpMinSignalScore < 1 || InpMinSignalScore > 100 ||
+      InpRiskPercent <= 0 ||
+      InpDailyLossLimit <= 0 ||
+      InpWeeklyLossLimit <= 0 ||
+      InpMaxPositions < 1 ||
+      InpATRPeriod < 2 ||
+      InpFastEMA < 2 ||
+      InpSlowEMA <= InpFastEMA ||
+      InpMaxSpreadPoints <= 0)
+   {
+      Print("Project 90: Invalid input parameters.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+
+   if(!SymbolSelect(InpSymbol, true))
+   {
+      Print("Project 90: Symbol unavailable: ", InpSymbol);
+      return INIT_FAILED;
+   }
+
+   h4Fast = iMA(InpSymbol, PERIOD_H4, InpFastEMA, 0, MODE_EMA, PRICE_CLOSE);
+   h4Slow = iMA(InpSymbol, PERIOD_H4, InpSlowEMA, 0, MODE_EMA, PRICE_CLOSE);
+   h1Fast = iMA(InpSymbol, PERIOD_H1, InpFastEMA, 0, MODE_EMA, PRICE_CLOSE);
+   h1Slow = iMA(InpSymbol, PERIOD_H1, InpSlowEMA, 0, MODE_EMA, PRICE_CLOSE);
+   h1ATR  = iATR(InpSymbol, PERIOD_H1, InpATRPeriod);
+
+   if(h4Fast == INVALID_HANDLE || h4Slow == INVALID_HANDLE ||
+      h1Fast == INVALID_HANDLE || h1Slow == INVALID_HANDLE ||
+      h1ATR  == INVALID_HANDLE)
+   {
+      Print("Project 90: Indicator creation failed.");
+      ReleaseHandles();
+      return INIT_FAILED;
+   }
+
+   UpdateRiskPeriods();
+   if(!riskReady)
+   {
+      Print("Project 90: Risk initialization failed.");
+      ReleaseHandles();
+      return INIT_FAILED;
+   }
+
+   if(!EventSetTimer(InpTimerSeconds))
+   {
+      Print("Project 90: Timer initialization failed.");
+      ReleaseHandles();
+      return INIT_FAILED;
+   }
+
+   Print("==================================");
+   Print("PROJECT 90 v1.00 INITIALIZED");
+   Print("Symbol: ", InpSymbol);
+   Print("Risk management: ACTIVE");
+   Print("Mode: MONITORING ONLY");
+   Print("NO ORDERS WILL BE EXECUTED");
+   Print("==================================");
+
+   return INIT_SUCCEEDED;
+}
+
+//==============================================================
+// HANDLE RELEASE HELPER
+//==============================================================
+void ReleaseHandles()
+{
+   if(h4Fast != INVALID_HANDLE) { IndicatorRelease(h4Fast); h4Fast = INVALID_HANDLE; }
+   if(h4Slow != INVALID_HANDLE) { IndicatorRelease(h4Slow); h4Slow = INVALID_HANDLE; }
+   if(h1Fast != INVALID_HANDLE) { IndicatorRelease(h1Fast); h1Fast = INVALID_HANDLE; }
+   if(h1Slow != INVALID_HANDLE) { IndicatorRelease(h1Slow); h1Slow = INVALID_HANDLE; }
+   if(h1ATR  != INVALID_HANDLE) { IndicatorRelease(h1ATR);  h1ATR  = INVALID_HANDLE; }
+}
+
+//==============================================================
+// DEINIT
+//==============================================================
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+   ReleaseHandles();
+   Print("PROJECT 90: Shutdown complete.");
+}
+
+//==============================================================
+// MAIN MONITORING ENGINE
+//==============================================================
+void OnTimer()
+{
+   // Refresh risk state every tick of the timer
+   UpdateRiskPeriods();
+   if(!riskReady)
+   {
+      Print("MONITORING BLOCKED: Risk state unavailable.");
+      return;
+   }
+
+   // Evaluate locks (persists them if triggered)
+   EvaluateRiskLocks();
+
+   // Only run the strategy once per closed M5 bar
+   datetime currentM5Bar = iTime(InpSymbol, PERIOD_M5, 1);
+   if(currentM5Bar == 0 || currentM5Bar == lastM5Bar)
+      return;
+   lastM5Bar = currentM5Bar;
+
+   // --- Directional context ---
+   ENUM_TREND h4Trend = GetTrend(h4Fast, h4Slow, PERIOD_H4);
+   ENUM_TREND h1Trend = GetTrend(h1Fast, h1Slow, PERIOD_H1);
+
+   int direction = 0;
+   if(h4Trend == TREND_BULL && h1Trend == TREND_BULL) direction =  1;
+   if(h4Trend == TREND_BEAR && h1Trend == TREND_BEAR) direction = -1;
+
+   // --- Risk summary ---
+   double dailyDD  = GetDailyDrawdown();
+   double weeklyDD = GetWeeklyDrawdown();
+
+   if(InpVerbose)
+   {
+      Print("========== PROJECT 90 v1.00 ==========");
+      Print("H4 Trend: ", TrendToString(h4Trend));
+      Print("H1 Trend: ", TrendToString(h1Trend));
+      Print("Daily DD: ",  DoubleToString(dailyDD,  2), "%");
+      Print("Weekly DD: ", DoubleToString(weeklyDD, 2), "%");
+   }
+
+   if(!IsRiskPermission())
+   {
+      if(InpVerbose) Print("RISK PERMISSION: BLOCKED");
+      return;
+   }
+
+   // --- Swing structure ---
+   double latestHigh, prevHigh, latestLow, prevLow;
+   if(!FindSwings(latestHigh, prevHigh, latestLow, prevLow))
+   {
+      if(InpVerbose) Print("Insufficient H1 swing data.");
+      return;
+   }
+
+   ENUM_TREND structure = GetMarketStructure(latestHigh, prevHigh,
+                                             latestLow,  prevLow);
+
+   // --- Sweep detection (M15) ---
+   datetime detectedSweepClose = 0;
+   int detectedSweep = CheckLiquiditySweep(latestHigh, latestLow,
+                                           detectedSweepClose);
+
+   if(detectedSweep != 0 && detectedSweepClose > pendingSweepClose)
+   {
+      pendingSweepDir   = detectedSweep;
+      pendingSweepClose = detectedSweepClose;
+   }
+
+   // --- Sweep expiry (15 minutes after sweep close) ---
+   // Fixed: compare against the CLOSE time of the latest closed M5 bar.
+   datetime latestClosedM5Close = iTime(InpSymbol, PERIOD_M5, 1)
+                                 + PeriodSeconds(PERIOD_M5);
+
+   if(pendingSweepClose > 0 &&
+      latestClosedM5Close >= pendingSweepClose + 900)
+   {
+      pendingSweepDir   = 0;
+      pendingSweepClose = 0;
+   }
+
+   // --- M5 confirmation ---
+   int confirmation = CheckM5Confirmation(pendingSweepDir,
+                                          pendingSweepClose);
+
+   // --- Score ---
+   int score = 0;
+
+   if(direction != 0)
+      score += 40;
+
+   bool structureAligned =
+      (direction ==  1 && structure == TREND_BULL) ||
+      (direction == -1 && structure == TREND_BEAR);
+
+   if(direction != 0 && structureAligned)
+      score += 20;
+
+   if(direction != 0 && pendingSweepDir == direction)
+      score += 20;
+
+   if(direction != 0 && confirmation == direction)
+      score += 20;
+
+   // --- ATR readiness ---
+   double atr = 0;
+   if(!GetIndicatorValue(h1ATR, 1, atr) || atr <= 0)
+   {
+      if(InpVerbose) Print("ATR unavailable. Monitoring skipped.");
+      return;
+   }
+
+   // --- Market price / spread ---
+   MqlTick tick;
+   if(!SymbolInfoTick(InpSymbol, tick))
+   {
+      if(InpVerbose) Print("Market tick unavailable.");
+      return;
+   }
+
+   double point = SymbolInfoDouble(InpSymbol, SYMBOL_POINT);
+   if(point <= 0 || tick.ask <= 0 || tick.bid <= 0 || tick.ask < tick.bid)
+   {
+      if(InpVerbose) Print("Invalid market prices.");
+      return;
+   }
+
+   double spread = (tick.ask - tick.bid) / point;
+
+   if(InpVerbose)
+   {
+      Print("Market Structure: ", TrendToString(structure));
+      Print("Structure Aligned: ", structureAligned);
+      Print("Liquidity Sweep: ", pendingSweepDir);
+      Print("M5 Confirmation: ", confirmation);
+      Print("Signal Score: ", score, "/100");
+      Print("ATR: ", DoubleToString(atr, 5));
+      Print("Spread: ", DoubleToString(spread, 1), " pts");
+   }
+
+   if(spread > InpMaxSpreadPoints)
+   {
+      if(InpVerbose) Print("SIGNAL BLOCKED: Spread too high.");
+      return;
+   }
+
+   // --- Final gate ---
+   if(direction != 0 &&
+      structureAligned &&
+      pendingSweepDir == direction &&
+      confirmation == direction &&
+      score >= InpMinSignalScore)
+   {
+      string dirStr = (direction == 1) ? "BULLISH" : "BEARISH";
+      Print(">>> VALID ", dirStr, " RESEARCH SIGNAL | Score ",
+            score, "/100 | ATR ", DoubleToString(atr, 5),
+            " | Spread ", DoubleToString(spread, 1), " pts");
+      Print(">>> MONITORING ONLY — no order executed.");
+   }
+   else if(InpVerbose)
+   {
+      Print("NO VALID ENTRY.");
+   }
+
+   if(InpVerbose) Print("======================================");
+}
+//+------------------------------------------------------------------+
